@@ -16,6 +16,7 @@ import unicodedata
 import os
 import ssl
 import urllib.error
+import re
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
@@ -763,6 +764,187 @@ def argocd_status():
     return jsonify(data)
 
 
+
+# ── Ski Conditions ──────────────────────────────────────────────────
+# Resort conditions are scraped only during each resort's local operating
+# hours. The Tidbyt app reads the cached results from GET /ski.
+#
+# These hours are initial estimates. Update them to match each resort's
+# published schedule, including holiday/special-hours changes.
+SKI_POLL_INTERVAL = 15 * 60  # 15 minutes
+SKI_CHECK_INTERVAL = 60     # Recheck operating hours every minute
+
+SKI_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/120.0.0.0 Safari/537.36"
+    ),
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "Accept-Language": "en-US,en;q=0.9",
+}
+
+SKI_RESORTS = {
+    "northstar": {
+        "name": "Northstar",
+        "url": "https://www.northstarcalifornia.com/the-mountain/mountain-conditions/terrain-and-lift-status.aspx",
+        "timezone": "America/Los_Angeles",
+        "open_hour": 9,
+        "close_hour": 16,
+    },
+    "heavenly": {
+        "name": "Heavenly",
+        "url": "https://www.skiheavenly.com/the-mountain/mountain-conditions/terrain-and-lift-status.aspx",
+        "timezone": "America/Los_Angeles",
+        "open_hour": 9,
+        "close_hour": 16,
+    },
+    "breckenridge": {
+        "name": "Breckenridge",
+        "url": "https://www.breckenridge.com/the-mountain/mountain-conditions/terrain-and-lift-status.aspx",
+        "timezone": "America/Denver",
+        "open_hour": 9,
+        "close_hour": 16,
+    },
+}
+
+_ski_cache = {
+    resort_id: {
+        "name": config["name"],
+        "open": 0,
+        "total": 0,
+        "status": "initializing",
+        "last_updated": None,
+        "last_checked": None,
+        "stale": False,
+        "error": None,
+    }
+    for resort_id, config in SKI_RESORTS.items()
+}
+_ski_cache_lock = threading.Lock()
+_ski_last_fetch = {resort_id: 0 for resort_id in SKI_RESORTS}
+
+
+def _ski_is_operating(resort):
+    """Check the current time against the resort's local operating hours."""
+    local_now = datetime.now(ZoneInfo(resort["timezone"]))
+    return resort["open_hour"] <= local_now.hour < resort["close_hour"]
+
+
+def _fetch_ski_trail_counts(url):
+    """Fetch and parse the embedded FR.TerrainStatusFeed JSON."""
+    request = urllib.request.Request(url, headers=SKI_HEADERS)
+    with urllib.request.urlopen(request, timeout=15) as response:
+        html = response.read().decode("utf-8", errors="replace")
+
+    match = re.search(
+        r"FR\.TerrainStatusFeed\s*=\s*(\{.*?\});",
+        html,
+        re.DOTALL,
+    )
+    if not match:
+        raise ValueError("Could not find FR.TerrainStatusFeed JSON")
+
+    feed_data = json.loads(match.group(1))
+    open_trails = 0
+    total_trails = 0
+
+    for area in feed_data.get("GroomingAreas", []):
+        trails = area.get("Trails", [])
+        total_trails += len(trails)
+        open_trails += sum(
+            1 for trail in trails if trail.get("IsOpen") is True
+        )
+
+    return {"open": open_trails, "total": total_trails}
+
+
+def _update_ski_conditions():
+    """Update ski cache; scrape only when the resort is operating and due."""
+    now = time.time()
+
+    for resort_id, resort in SKI_RESORTS.items():
+        checked_at = datetime.now(
+            ZoneInfo(resort["timezone"])
+        ).isoformat(timespec="seconds")
+
+        if not _ski_is_operating(resort):
+            # A closed resort has zero open trails. Keep the last known total
+            # so the display can still show the resort's possible trail count.
+            with _ski_cache_lock:
+                cached = _ski_cache[resort_id]
+                cached.update({
+                    "name": resort["name"],
+                    "open": 0,
+                    "status": "closed",
+                    "last_checked": checked_at,
+                    "stale": False,
+                    "error": None,
+                })
+            continue
+
+        if now - _ski_last_fetch[resort_id] < SKI_POLL_INTERVAL:
+            # Still operating, but the last scrape is recent enough.
+            with _ski_cache_lock:
+                _ski_cache[resort_id]["status"] = "open"
+                _ski_cache[resort_id]["last_checked"] = checked_at
+            continue
+
+        try:
+            counts = _fetch_ski_trail_counts(resort["url"])
+            updated_at = datetime.now(
+                ZoneInfo(resort["timezone"])
+            ).isoformat(timespec="seconds")
+
+            with _ski_cache_lock:
+                _ski_cache[resort_id].update({
+                    "name": resort["name"],
+                    "open": counts["open"],
+                    "total": counts["total"],
+                    "status": "open",
+                    "last_updated": updated_at,
+                    "last_checked": checked_at,
+                    "stale": False,
+                    "error": None,
+                })
+
+            _ski_last_fetch[resort_id] = now
+            print(
+                f"Ski update: {resort['name']} "
+                f"{counts['open']}/{counts['total']} trails open"
+            )
+
+        except Exception as e:
+            print(f"Ski conditions error ({resort['name']}): {e}")
+            with _ski_cache_lock:
+                cached = _ski_cache[resort_id]
+                cached.update({
+                    "name": resort["name"],
+                    "status": "error",
+                    "last_checked": checked_at,
+                    "stale": cached["last_updated"] is not None,
+                    "error": str(e),
+                })
+            # Back off after failures too, so an unavailable site is not
+            # hammered every minute. Last successful counts remain cached.
+            _ski_last_fetch[resort_id] = now
+
+
+def _ski_poller():
+    """Check resort hours every minute; scrape at most every 15 minutes."""
+    while True:
+        try:
+            _update_ski_conditions()
+        except Exception as e:
+            print(f"Ski poller error: {e}")
+        time.sleep(SKI_CHECK_INTERVAL)
+
+
+# Start ski conditions poller.
+_ski_thread = threading.Thread(target=_ski_poller, daemon=True)
+_ski_thread.start()
+
+
 # ── Routes ─────────────────────────────────────────────────────────
 @app.route("/stats")
 def stats():
@@ -847,6 +1029,17 @@ def flights():
             "last_updated":  datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%SZ"),
         })
     return jsonify(data)
+
+@app.route("/ski")
+def ski():
+    """Return cached trail counts and operating status for the three resorts."""
+    with _ski_cache_lock:
+        data = {
+            resort_id: dict(resort_data)
+            for resort_id, resort_data in _ski_cache.items()
+        }
+    return jsonify(data)
+
 
 @app.route("/health")
 def health():
