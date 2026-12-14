@@ -62,3 +62,11 @@ Do not commit credentials, kubeconfig files, rendered Secret manifests, or local
 The Stats API and aircraft database Job currently reference `stats-api:latest`. The image must be built and available on the appropriate Kubernetes node before those workloads can run with `imagePullPolicy: Never`.
 
 A future improvement is to publish versioned images to GitHub Container Registry and use Argo CD for GitOps deployment.
+
+### Docker Build Example
+
+docker buildx build \
+  --platform linux/arm64 \
+  -t ghcr.io/donahuebrendan/homelab-stats-api:v5 \
+  --push \
+  apps/tronbyt/stats-api
