@@ -305,10 +305,10 @@ SLEEPER_LEAGUE_ID = "1339420703467773952"
 SLEEPER_BASE_URL  = "https://api.sleeper.app/v1"
 
 TEAM_TO_FRIEND = {
-    "A plane hit the 2nd Bower": "Brendan",
+    "Pearl Harvey": "Brendan",
     "Belichick's Goon Squad":    "Danny",
     "Embryogenesis":             "Hank",
-    "Bag End Bagginses":         "Caleb",
+    "1 2 3 Packers":         "Caleb",
     "Joe-ver the Rhine":         "Andrew",
     "Amon-Ra Speedwagon":        "Niles",
     "Stidham is #1":             "Justin",
